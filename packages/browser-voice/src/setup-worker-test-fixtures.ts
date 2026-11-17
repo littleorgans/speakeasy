@@ -18,6 +18,7 @@ sys.exit(worker.main())
 `;
 // An Apple speech runner that answers ready, records its pid on the first take, then stays busy
 // as native inference does, never reading the input EOF its Python owner's exit leaves.
+// BUSY_RUNNER_DROP_STDERR points its fd 2 at /dev/null first, so it holds no transport pipe.
 export const BUSY_RUNNER = `
 import json, os, signal, sys, time
 if os.environ.get("BUSY_RUNNER_IGNORE_TERM"):
@@ -25,6 +26,10 @@ if os.environ.get("BUSY_RUNNER_IGNORE_TERM"):
 sys.stdout.write(json.dumps({"kind": "ready", "backend": "apple", "variant": "speech-transcriber"}) + "\\n")
 sys.stdout.flush()
 sys.stdin.buffer.read(5)
+if os.environ.get("BUSY_RUNNER_DROP_STDERR"):
+    null = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, 2)
+    os.close(null)
 with open(os.environ["BUSY_RUNNER_MARKER"], "w") as target:
     target.write(str(os.getpid()))
 while True:

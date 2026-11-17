@@ -102,3 +102,25 @@ test("retirement ends a busy native runner before the slot is reusable, even one
   }
 });
 
+
+test("retirement ends a busy runner that dropped the transport stderr before the slot is reusable", async (t) => {
+  const marker = join(directory, "dropped-stderr-runner.pid");
+  process.env.BUSY_RUNNER_MARKER = marker;
+  process.env.BUSY_RUNNER_IGNORE_TERM = "1";
+  process.env.BUSY_RUNNER_DROP_STDERR = "1";
+  t.after(() => {
+    delete process.env.BUSY_RUNNER_MARKER; delete process.env.BUSY_RUNNER_IGNORE_TERM;
+    delete process.env.BUSY_RUNNER_DROP_STDERR;
+  });
+  const worker = new PythonSetupWorker({ setupId: "apple/speech", pythonPath: PYTHON, workerPath,
+    backendOptions: { runnerPath }, loadTimeoutMs: 3000, operationTimeoutMs: 3000 });
+  t.after(() => worker.close());
+  const controller = new AbortController();
+  const rejected = assert.rejects(worker.transcribe(new Float32Array([0.5]), controller.signal), /cancelled/);
+  const pid = await markerPid(marker);
+  // No transport pipe keeps the slot held: only the process group's emptiness can.
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* Already exited. */ } });
+  controller.abort();
+  await rejected;
+  assertExited(pid);
+});
