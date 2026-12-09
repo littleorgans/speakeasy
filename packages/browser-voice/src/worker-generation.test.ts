@@ -4,7 +4,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256 } from "./setup-protocol.ts";
-import { assertExited, BUSY_RUNNER, markerPid, NATIVE_WORKER, parentPid, PYTHON } from "./setup-worker-test-fixtures.ts";
+import { assertExited, BUSY_RUNNER, BUSY_RUNNER_TEST_TIMEOUT_MS, markerPid, NATIVE_WORKER, parentPid, PYTHON }
+  from "./setup-worker-test-fixtures.ts";
 import { RETIRE_GRACE_MS, WorkerGeneration, type Header } from "./worker-generation.ts";
 
 let directory: string;
@@ -32,10 +33,13 @@ async function busyGeneration(t: TestContext, { holdStderr = false, timeoutMs = 
     delete process.env.BUSY_RUNNER_DROP_STDERR;
   });
   const generation = new WorkerGeneration({ setupId: "apple/speech", pythonPath: PYTHON, workerPath, onStderr() {} });
+  let group: number | undefined;
+  // Kill the group before awaiting retirement, so a regressed escalation cannot hang cleanup or leak a runner.
   t.after(async () => {
     generation.retire(new Error("test over"));
+    if (group !== undefined) try { process.kill(-group, "SIGKILL"); } catch { /* Already empty. */ }
     await generation.retired;
-  });
+  }, { timeout: BUSY_RUNNER_TEST_TIMEOUT_MS });
   await generation.request("load", "ready", { options: { runnerPath } }, Buffer.alloc(0), 3000);
   const body = Buffer.from(new Float32Array([0.5]).buffer);
   const transcribing = generation.request("transcribe", "result", { sampleRate: 16000, channels: 1, sampleCount: 1,
@@ -43,11 +47,13 @@ async function busyGeneration(t: TestContext, { holdStderr = false, timeoutMs = 
   // Observed by each test; this only keeps an early rejection from going unhandled.
   transcribing.catch(() => {});
   const runnerPid = await markerPid(marker);
-  t.after(() => { try { process.kill(runnerPid, "SIGKILL"); } catch { /* Already exited. */ } });
-  return { generation, transcribing, runnerPid, pythonPid: parentPid(runnerPid) };
+  group = parentPid(runnerPid);
+  return { generation, transcribing, runnerPid, pythonPid: group };
 }
 
-test("retired waits for a busy runner that ignores SIGTERM and holds no transport pipe", async (t) => {
+const timeout = { timeout: BUSY_RUNNER_TEST_TIMEOUT_MS };
+
+test("retired waits for a busy runner that ignores SIGTERM and holds no transport pipe", timeout, async (t) => {
   const { generation, transcribing, runnerPid, pythonPid } = await busyGeneration(t);
   generation.retire(new Error("retire now"));
   await generation.retired;
@@ -56,7 +62,7 @@ test("retired waits for a busy runner that ignores SIGTERM and holds no transpor
   await assert.rejects(transcribing, /retire now/);
 });
 
-test("retired waits for a busy runner that ignores SIGTERM and holds stderr", async (t) => {
+test("retired waits for a busy runner that ignores SIGTERM and holds stderr", timeout, async (t) => {
   const { generation, transcribing, runnerPid, pythonPid } = await busyGeneration(t, { holdStderr: true });
   generation.retire(new Error("retire now"));
   await generation.retired;
@@ -65,7 +71,7 @@ test("retired waits for a busy runner that ignores SIGTERM and holds stderr", as
   await assert.rejects(transcribing, /retire now/);
 });
 
-test("a leader that exits on its own fails the request and still retires the whole group", async (t) => {
+test("a leader that exits on its own fails the request and still retires the whole group", timeout, async (t) => {
   const { generation, transcribing, runnerPid, pythonPid } = await busyGeneration(t);
   process.kill(pythonPid, "SIGKILL");
   await assert.rejects(transcribing, /worker (exited|protocol pipe closed)/);
@@ -74,14 +80,14 @@ test("a leader that exits on its own fails the request and still retires the who
   assert.ok(generation.failure);
 });
 
-test("a request deadline retires the group", async (t) => {
+test("a request deadline retires the group", timeout, async (t) => {
   const { generation, transcribing, runnerPid } = await busyGeneration(t, { timeoutMs: 200 });
   await assert.rejects(transcribing, /transcribe timed out after 200 ms/);
   await generation.retired;
   assertExited(runnerPid);
 });
 
-test("retire is idempotent and retired settles once", async (t) => {
+test("retire is idempotent and retired settles once", timeout, async (t) => {
   const { generation, runnerPid, pythonPid } = await busyGeneration(t);
   const kill = t.mock.method(process, "kill");
   const groupSignals = () => kill.mock.calls.filter(({ arguments: [pid] }) => pid === -pythonPid)

@@ -36,6 +36,9 @@ while True:
     time.sleep(1)
 `;
 
+/** For a busy runner test and its cleanup: far above a normal run (under 1 s), so a hung retirement fails. */
+export const BUSY_RUNNER_TEST_TIMEOUT_MS = 10_000;
+
 export async function markerPid(path: string): Promise<number> {
   const deadline = performance.now() + 3000;
   while (performance.now() < deadline) {

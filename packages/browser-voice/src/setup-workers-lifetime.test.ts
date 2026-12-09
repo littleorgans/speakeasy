@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { PythonSetupWorker } from "./setup-workers.ts";
-import { assertExited, BUSY_RUNNER, markerPid, NATIVE_WORKER, parentPid, PYTHON } from "./setup-worker-test-fixtures.ts";
+import { assertExited, BUSY_RUNNER, BUSY_RUNNER_TEST_TIMEOUT_MS, markerPid, NATIVE_WORKER, parentPid, PYTHON }
+  from "./setup-worker-test-fixtures.ts";
 
 let directory: string;
 let workerPath: string;
@@ -103,7 +104,8 @@ test("retirement ends a busy native runner before the slot is reusable, even one
 });
 
 
-test("retirement ends a busy runner that dropped the transport stderr before the slot is reusable", async (t) => {
+test("retirement ends a busy runner that dropped the transport stderr before the slot is reusable",
+  { timeout: BUSY_RUNNER_TEST_TIMEOUT_MS }, async (t) => {
   const marker = join(directory, "dropped-stderr-runner.pid");
   process.env.BUSY_RUNNER_MARKER = marker;
   process.env.BUSY_RUNNER_IGNORE_TERM = "1";
@@ -114,12 +116,17 @@ test("retirement ends a busy runner that dropped the transport stderr before the
   });
   const worker = new PythonSetupWorker({ setupId: "apple/speech", pythonPath: PYTHON, workerPath,
     backendOptions: { runnerPath }, loadTimeoutMs: 3000, operationTimeoutMs: 3000 });
-  t.after(() => worker.close());
+  let group: number | undefined;
+  // Kill the group before awaiting close, so a regressed escalation cannot hang cleanup or leak a runner.
+  t.after(async () => {
+    if (group !== undefined) try { process.kill(-group, "SIGKILL"); } catch { /* Already empty. */ }
+    await worker.close();
+  }, { timeout: BUSY_RUNNER_TEST_TIMEOUT_MS });
   const controller = new AbortController();
   const rejected = assert.rejects(worker.transcribe(new Float32Array([0.5]), controller.signal), /cancelled/);
   const pid = await markerPid(marker);
   // No transport pipe keeps the slot held: only the process group's emptiness can.
-  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* Already exited. */ } });
+  group = parentPid(pid);
   controller.abort();
   await rejected;
   assertExited(pid);
