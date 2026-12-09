@@ -1,11 +1,9 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { endianness } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { NamesSnapshot } from "./names.ts";
 import {
   assertLivePartial, MAX_HEADER_BYTES as MAX_WORKER_HEADER_BYTES, MAX_PCM_BYTES as MAX_WORKER_PCM_BYTES,
-  MAX_TEXT_BYTES as MAX_WORKER_TEXT_BYTES, SETUP_PROTOCOL_VERSION, sha256 as hash,
+  MAX_TEXT_BYTES as MAX_WORKER_TEXT_BYTES, sha256 as hash,
   type LivePartial, type LiveSettings, type PcmIdentity, type SetupId, type SetupExecution, type SetupExecutionContext,
   type SetupExecutionResult, type SetupExecutor, type SetupLoadContext, type SetupLoadResult,
 } from "./setup-protocol.ts";
@@ -13,8 +11,9 @@ import { isCpuSetupId, type ChildTranscriber, type CpuReady, type CpuSetupId } f
 import { isWorkerOutput, LOCAL_OUTPUT_MODELS, type LocalOutputModelId } from "../../speech-io/src/tts/catalogue.ts";
 import type { SynthRequest } from "../../speech-io/src/tts/synth.ts";
 import { CLEANUP_MODEL_IDS, isCleanupModelId, type CleanupModelId } from "./text-cleanup.ts";
+import { record, SetupWorkerError, WorkerGeneration, type Header } from "./worker-generation.ts";
 
-export { MAX_WORKER_HEADER_BYTES, MAX_WORKER_PCM_BYTES, MAX_WORKER_TEXT_BYTES };
+export { MAX_WORKER_HEADER_BYTES, MAX_WORKER_PCM_BYTES, MAX_WORKER_TEXT_BYTES, SetupWorkerError };
 
 const WORKER_PATH = fileURLToPath(new URL("../runtime/worker.py", import.meta.url));
 /** Speech in setups, speech out worker voices and text cleanup models share this one Python worker. */
@@ -50,31 +49,12 @@ export type PythonWorkerOptions = {
   operationTimeoutMs?: number;
 };
 
-export class SetupWorkerError extends Error {
-  readonly rawText: string | undefined;
-  constructor(message: string, rawText?: string) {
-    super(message);
-    this.name = "SetupWorkerError";
-    this.rawText = rawText;
-  }
-}
-
-type Header = Record<string, unknown>;
-type Pending = {
-  id: number; operation: string; type: string;
-  resolve(header: Header): void; reject(error: Error): void; timer: NodeJS.Timeout;
-};
 type Session = {
-  child: ChildProcessWithoutNullStreams; generation: string; buffer: Buffer;
-  pending?: Pending; failure?: Error; metadata?: Record<string, unknown>; used: boolean;
-  closed: Promise<void>; finish(): void; exited: boolean; killTimer?: NodeJS.Timeout;
+  generation: WorkerGeneration; metadata?: Record<string, unknown>; used: boolean;
   /** The names snapshot this generation loaded with; none for a setup that takes no names. */
   names?: NamesSnapshot;
 };
 
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 function finiteTime(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -136,19 +116,12 @@ function positiveOption(value: number | undefined, fallback: number): number {
   if (!Number.isFinite(value) || value <= 0) throw new Error("worker deadlines must be positive");
   return value;
 }
-/** Signals the worker's process group, so native runners it started end with it. */
-function signalGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
-  if (child.pid === undefined) return void child.kill(signal);
-  try { process.kill(-child.pid, signal); } catch { /* The group already ended. */ }
-}
-
-/** One backend, one in flight operation. Failed generations settle only after process close. */
+/** One backend, one in flight operation. A failed generation frees the slot only once its whole process group exited. */
 export class PythonSetupWorker {
   readonly #options: PythonWorkerOptions;
   readonly #loadTimeoutMs: number;
   readonly #operationTimeoutMs: number;
   #session: Session | undefined;
-  #nextId = 0;
   #busy = false;
   #closed = false;
   #stderr = Buffer.alloc(0);
@@ -264,8 +237,8 @@ export class PythonSetupWorker {
     this.#closed = true;
     const session = this.#session;
     if (session) {
-      this.#retire(session, new SetupWorkerError("worker closed"));
-      await session.closed;
+      session.generation.retire(new SetupWorkerError("worker closed"));
+      await session.generation.retired;
     }
   }
 
@@ -273,8 +246,8 @@ export class PythonSetupWorker {
     if (this.#busy) throw new SetupWorkerError("worker is busy");
     const session = this.#session;
     if (session) {
-      this.#retire(session, new SetupWorkerError("worker released"));
-      await session.closed;
+      session.generation.retire(new SetupWorkerError("worker released"));
+      await session.generation.retired;
     }
   }
 
@@ -292,20 +265,20 @@ export class PythonSetupWorker {
     this.#busy = true;
     const started = performance.now();
     let session: Session | undefined;
-    const cancel = () => { if (session) this.#retire(session, new SetupWorkerError("worker cancelled")); };
+    const cancel = () => { session?.generation.retire(new SetupWorkerError("worker cancelled")); };
     signal?.addEventListener("abort", cancel, { once: true });
     try {
       // An idle child may already be retiring. Keep this slot until it exits.
-      if (requireReady && (!this.#session?.metadata || this.#session.failure)) {
+      if (requireReady && (!this.#session?.metadata || this.#session.generation.failure)) {
         throw new SetupWorkerError("worker is not ready; explicit load required");
       }
-      if (this.#session?.failure) await this.#session.closed;
+      if (this.#session?.generation.failure) await this.#session.generation.retired;
       const names = operation === "load" ? fields.names as NamesSnapshot | undefined : this.#session?.names;
       if (this.#session && this.#session.names?.digest !== names?.digest) {
         // The list changed: this generation exits before the next one loads.
         const stale = this.#session;
-        this.#retire(stale, new SetupWorkerError("names changed"));
-        await stale.closed;
+        stale.generation.retire(new SetupWorkerError("names changed"));
+        await stale.generation.retired;
       }
       if (this.#closed) throw new SetupWorkerError("worker closed");
       if (signal?.aborted) throw new SetupWorkerError("worker cancelled");
@@ -313,7 +286,7 @@ export class PythonSetupWorker {
       let startupMs = 0;
       if (!session.metadata) {
         session.names = names;
-        const ready = await this.#request(session, "load", "ready", {
+        const ready = await session.generation.request("load", "ready", {
           options: { ...this.#options.backendOptions, ...(names ? { names: names.names } : {}) },
         }, Buffer.alloc(0), this.#loadTimeoutMs);
         if (!record(ready.metadata) || !matches(ready.metadata, this.#options.expectedIdentity ?? {})) {
@@ -323,31 +296,31 @@ export class PythonSetupWorker {
         startupMs = performance.now() - started;
       }
       if (signal?.aborted) cancel();
-      if (session.failure) throw session.failure;
+      if (session.generation.failure) throw session.generation.failure;
       // Ready includes backend load. Independent process startup is unavailable.
       if (operation === "load") return { startupMs: startupMs > 0 ? null : 0,
         loadMs: startupMs > 0 && finiteTime(session.metadata.loadMs) ? session.metadata.loadMs : startupMs > 0 ? null : 0,
         firstUse: !session.used };
       if (operation === "feed") {
-        const reply = await this.#request(session, operation, "partial", fields, body, this.#operationTimeoutMs);
+        const reply = await session.generation.request(operation, "partial", fields, body, this.#operationTimeoutMs);
         const partial = reply.partial;
         try { assertLivePartial(partial); }
         catch { throw new SetupWorkerError("invalid worker partial"); }
-        if (session.failure) throw session.failure;
+        if (session.generation.failure) throw session.generation.failure;
         // The final pass after live words is no longer this generation's first use.
         session.used = true;
         return { stable: partial.stable, tentative: partial.tentative, processingMs: partial.processingMs };
       }
       if (operation === "speak") {
-        const reply = await this.#request(session, operation, "audio", fields, body, this.#operationTimeoutMs);
+        const reply = await session.generation.request(operation, "audio", fields, body, this.#operationTimeoutMs);
         const samples = voicePcm(reply);
-        if (session.failure) throw session.failure;
+        if (session.generation.failure) throw session.generation.failure;
         const firstUse = !session.used;
         session.used = true;
         return { samples, sampleRate: (reply.audio as Header).sampleRate as number, processingMs: reply.processingMs as number,
           firstUse, startupLoadWallMs: startupMs, workerWallMs: performance.now() - started };
       }
-      const reply = await this.#request(session, operation, "result", fields, body, this.#operationTimeoutMs);
+      const reply = await session.generation.request(operation, "result", fields, body, this.#operationTimeoutMs);
       const result = reply.result;
       if (!record(result) || typeof result.text !== "string" || !finiteTime(result.processingMs)
         || (result.decodeMs !== undefined && result.decodeMs !== null && !finiteTime(result.decodeMs))
@@ -355,7 +328,7 @@ export class PythonSetupWorker {
         || (result.diagnostics !== undefined && !record(result.diagnostics))) {
         throw new SetupWorkerError("invalid worker result");
       }
-      if (session.failure) throw session.failure;
+      if (session.generation.failure) throw session.generation.failure;
       const firstUse = !session.used;
       session.used = true;
       return { text: result.text, processingMs: result.processingMs,
@@ -366,8 +339,8 @@ export class PythonSetupWorker {
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
       if (session) {
-        this.#retire(session, failure);
-        await session.closed;
+        session.generation.retire(failure);
+        await session.generation.retired;
       }
       throw failure;
     } finally {
@@ -377,107 +350,16 @@ export class PythonSetupWorker {
   }
 
   #spawn(): Session {
-    const generation = randomUUID();
-    // A separate lifetime pipe stays observable while Python is blocked in a backend call.
-    const child = spawn(this.#options.pythonPath, ["-B", "-u", this.#options.workerPath ?? WORKER_PATH,
-      "--setup", this.#options.setupId, "--generation", generation, "--parent-fd", "3"],
-      { stdio: ["pipe", "pipe", "pipe", "pipe"],
-      // Its own process group: retirement reaches every runner it starts, busy ones included.
-      detached: true });
-    let finish!: () => void;
-    const closed = new Promise<void>((resolve) => { finish = resolve; });
-    const session: Session = { child, generation, buffer: Buffer.alloc(0), used: false,
-      closed, finish, exited: false };
-    this.#session = session;
     this.#stderr = Buffer.alloc(0);
-    child.stdout.on("data", (chunk: Buffer) => this.#receive(session, chunk));
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (this.#session === session) this.#stderr = Buffer.from(Buffer.concat([this.#stderr, chunk]).subarray(-16_384));
-    });
-    child.stdin.on("error", (error) => this.#retire(session, error));
-    child.stdout.on("error", (error) => this.#retire(session, error));
-    child.stdout.on("end", () => this.#retire(session, new SetupWorkerError("worker protocol pipe closed")));
-    child.on("error", (error) => this.#retire(session, error));
-    child.on("exit", () => { session.failure ??= new SetupWorkerError("worker exited"); });
-    child.on("close", (code, signal) => {
-      session.exited = true;
-      clearTimeout(session.killTimer);
-      const pending = session.pending;
-      session.pending = undefined;
-      if (pending) {
-        clearTimeout(pending.timer);
-        pending.reject(session.failure ?? new SetupWorkerError(`worker exited (${signal ?? code})`));
-      }
-      if (this.#session === session) this.#session = undefined;
-      session.finish();
-    });
+    const generation = new WorkerGeneration({ setupId: this.#options.setupId, pythonPath: this.#options.pythonPath,
+      workerPath: this.#options.workerPath ?? WORKER_PATH,
+      onStderr: (chunk) => {
+        if (this.#session === session) this.#stderr = Buffer.from(Buffer.concat([this.#stderr, chunk]).subarray(-16_384));
+      } });
+    const session: Session = { generation, used: false };
+    this.#session = session;
+    void generation.retired.then(() => { if (this.#session === session) this.#session = undefined; });
     return session;
-  }
-
-  #request(session: Session, operation: string, type: string, fields: Header, body: Buffer, timeoutMs: number): Promise<Header> {
-    if (session.failure) return Promise.reject(session.failure);
-    const id = ++this.#nextId;
-    const header = Buffer.from(JSON.stringify({ ...fields, version: SETUP_PROTOCOL_VERSION, generation: session.generation,
-      id, setupId: this.#options.setupId, operation, pcmBytes: body.length }), "utf8");
-    if (header.length > MAX_WORKER_HEADER_BYTES) throw new SetupWorkerError("request exceeds header limit");
-    const prefix = Buffer.alloc(4);
-    prefix.writeUInt32LE(header.length);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.#retire(session,
-        new SetupWorkerError(`${operation} timed out after ${timeoutMs} ms`)), timeoutMs);
-      session.pending = { id, operation, type, resolve, reject, timer };
-      const frame = Buffer.concat([prefix, header, body]);
-      session.child.stdin.write(frame, (error) => { if (error) this.#retire(session, error); });
-    });
-  }
-
-  #receive(session: Session, chunk: Buffer): void {
-    if (session.failure) return;
-    try {
-      if (!session.pending) throw new Error("unsolicited reply");
-      session.buffer = Buffer.concat([session.buffer, chunk]);
-      while (session.buffer.length >= 4) {
-        const length = session.buffer.readUInt32LE();
-        if (length === 0 || length > MAX_WORKER_HEADER_BYTES) throw new Error("invalid reply length");
-        if (session.buffer.length < length + 4) return;
-        const json = new TextDecoder("utf-8", { fatal: true }).decode(session.buffer.subarray(4, length + 4));
-        const reply: unknown = JSON.parse(json);
-        // Only a voice's audio reply carries PCM after its header.
-        const pcmBytes = record(reply) && reply.type === "audio" ? reply.pcmBytes : 0;
-        if (!Number.isSafeInteger(pcmBytes) || (pcmBytes as number) < 0 || (pcmBytes as number) > MAX_WORKER_PCM_BYTES) {
-          throw new Error("invalid reply PCM length");
-        }
-        if (session.buffer.length < length + 4 + (pcmBytes as number)) return;
-        const pcm = Buffer.from(session.buffer.subarray(length + 4, length + 4 + (pcmBytes as number)));
-        session.buffer = session.buffer.subarray(length + 4 + (pcmBytes as number));
-        const pending = session.pending;
-        if (!record(reply) || !pending || reply.version !== SETUP_PROTOCOL_VERSION || reply.generation !== session.generation
-          || reply.id !== pending.id || reply.setupId !== this.#options.setupId
-          || reply.operation !== pending.operation || reply.pcmBytes !== pcmBytes) throw new Error("reply envelope mismatch");
-        if (reply.type === "error") {
-          if (typeof reply.error !== "string" || (reply.rawText !== undefined && typeof reply.rawText !== "string")) {
-            throw new Error("invalid worker error");
-          }
-          this.#retire(session, new SetupWorkerError(reply.error, reply.rawText as string | undefined));
-          return;
-        }
-        if (reply.type !== pending.type) throw new Error("unexpected reply type");
-        session.pending = undefined;
-        clearTimeout(pending.timer);
-        pending.resolve(pending.type === "audio" ? { ...reply, pcm } : reply);
-        if (session.buffer.length) throw new Error("unsolicited reply bytes");
-      }
-    } catch (error) {
-      this.#retire(session, new SetupWorkerError(error instanceof Error ? error.message : String(error)));
-    }
-  }
-
-  #retire(session: Session, error: Error): void {
-    session.failure ??= error;
-    if (session.exited || session.killTimer) return;
-    signalGroup(session.child, "SIGTERM");
-    session.killTimer = setTimeout(() => signalGroup(session.child, "SIGKILL"), 250);
-    session.killTimer.unref();
   }
 }
 

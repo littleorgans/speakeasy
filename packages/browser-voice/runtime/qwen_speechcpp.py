@@ -17,10 +17,9 @@ import json
 import math
 import os
 from pathlib import Path
-import subprocess
-import sys
 import time
 
+import native_runner
 from pins import attest_snapshot, pinned_files
 
 
@@ -109,11 +108,10 @@ class Backend:
         attest_snapshot(self._model_path, self._files, "Qwen3 TTS")
         start = time.perf_counter()
         # Native diagnostics go to the transport's stderr; the protocol owns stdout.
-        self._model = subprocess.Popen(
-            [str(self._runner), "worker", str(self._model_path / self._spec["file"]), "--device", "gpu",
-             "--threads", str(THREADS), "--no-warmup"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, text=True,
-            env={**os.environ, "SPEECH_NO_UPDATE_CHECK": "1"})
+        self._model = native_runner.start(
+            [self._runner, "worker", self._model_path / self._spec["file"], "--device", "gpu",
+             "--threads", THREADS, "--no-warmup"],
+            text=True, env={**os.environ, "SPEECH_NO_UPDATE_CHECK": "1"})
         try:
             ready = self._line()
             if ready.get("type") != "ready":
@@ -163,13 +161,5 @@ class Backend:
 
     def close(self):
         process, self._model, self._metadata = self._model, None, None
-        if process is None:
-            return
-        try:
-            process.stdin.close()
-            process.wait(timeout=5)
-        except Exception:
-            process.kill()
-            process.wait()
-        finally:
-            process.stdout.close()
+        if process is not None:
+            native_runner.stop(process)

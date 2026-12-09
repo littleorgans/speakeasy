@@ -18,9 +18,9 @@ import json
 import math
 from pathlib import Path
 import struct
-import subprocess
 import time
 
+import native_runner
 from pins import attest_snapshot, pinned_files
 
 
@@ -88,8 +88,7 @@ class Backend:
         """The runner for a voice, started on first use: one per voice where the voice is a launch argument."""
         key = voice if self._spec["perVoice"] else None
         if key not in self._processes:
-            process = subprocess.Popen([str(self._runner), *self._spec["args"](self._model_path, voice)],
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            process = native_runner.start([self._runner, *self._spec["args"](self._model_path, voice)])
             self._processes[key] = (process, None)
             kind, payload = self._frame(process)
             if kind != READY:
@@ -145,12 +144,4 @@ class Backend:
     def close(self):
         processes, self._processes = self._processes, {}
         for process, _ in processes.values():
-            try:
-                process.stdin.write(b"Q\n")
-                process.stdin.close()
-                process.wait(timeout=CLOSE_WAIT_S)
-            except Exception:
-                process.kill()
-                process.wait()
-            finally:
-                process.stdout.close()
+            native_runner.stop(process, quit=b"Q\n", timeout=CLOSE_WAIT_S)
